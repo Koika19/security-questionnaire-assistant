@@ -8,6 +8,7 @@ from itertools import chain
 from pathlib import Path
 
 from openpyxl import load_workbook
+from pypdf import PdfReader
 
 
 STOP_WORDS = frozenset(
@@ -41,10 +42,28 @@ def document_passages(documents):
 
     passages = []
     for path in sorted(documents.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in {".md", ".txt"}:
+        if not path.is_file() or path.suffix.lower() not in {".md", ".txt", ".pdf"}:
             continue
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
         source = path.relative_to(documents).as_posix()
+        if path.suffix.lower() == ".pdf":
+            try:
+                reader = PdfReader(path)
+            except Exception as error:
+                raise ValueError(f"Could not read PDF {source}: {error}") from error
+            for page_number, page in enumerate(reader.pages, start=1):
+                text = page.extract_text()
+                if not text or not text.strip():
+                    continue
+                for excerpt in re.split(r"\n\s*\n", text.strip()):
+                    excerpt = excerpt.strip()
+                    terms = search_terms(excerpt)
+                    if terms and len(excerpt) <= 32767:
+                        passages.append(
+                            Passage(excerpt, f"{source}:page {page_number}", terms)
+                        )
+            continue
+
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
         paragraph = []
         for number, line in enumerate(chain(lines, ("",)), start=1):
             if line.strip():
@@ -64,7 +83,7 @@ def document_passages(documents):
 
     if not passages:
         raise ValueError(
-            "No searchable text found in UTF-8 Markdown or text documents."
+            "No searchable text found in UTF-8 Markdown, text or text-layer PDF documents."
         )
     return passages
 
