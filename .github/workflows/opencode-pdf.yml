@@ -1,0 +1,107 @@
+name: OpenCode PDF cloud trial
+
+on:
+  push:
+    branches:
+      - codex/opencode-pdf-trial
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-pdf-trial
+  cancel-in-progress: false
+
+jobs:
+  pdf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      OPENCODE_MODEL: opencode/deepseek-v4.1-flash-free
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install OpenCode and independent test dependencies
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz \
+            -o "$RUNNER_TEMP/opencode.tar.gz"
+          mkdir "$RUNNER_TEMP/opencode-bin"
+          tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP/opencode-bin"
+          echo "$RUNNER_TEMP/opencode-bin" >> "$GITHUB_PATH"
+          python -m venv "$RUNNER_TEMP/pdf-venv"
+          "$RUNNER_TEMP/pdf-venv/bin/pip" install 'openpyxl==3.1.5' 'pypdf>=6,<7' reportlab
+
+      - name: Run free OpenCode on the public code
+        env:
+          OPENCODE_CONFIG_CONTENT: '{"permission":{"bash":"deny","webfetch":"deny","websearch":"deny","external_directory":"deny"}}'
+        run: |
+          opencode run --standalone --model "$OPENCODE_MODEL" \
+            'Выполни первый технический шаг из плана портфолио Koika19. Добавь поиск по текстовым PDF с pypdf в questionnaire.py. Сохрани поиск по Markdown и TXT, структуру Excel и существующие ответы. Цитата из PDF должна содержать имя файла и номер страницы, страницы считаются с единицы. Обнови requirements.txt и добавь в README пояснения на русском и английском. Меняй только эти три файла. Проверку выполнит отдельный шаг GitHub Actions. Не коммить и не публикуй.'
+
+      - name: Verify the generated patch
+        run: |
+          git diff --check
+          git diff --quiet -- questionnaire.py && { echo 'OpenCode did not change questionnaire.py'; exit 1; }
+          while IFS= read -r path; do
+            case "$path" in
+              questionnaire.py|requirements.txt|README.md) ;;
+              *) echo "Unexpected changed file: $path"; exit 1 ;;
+            esac
+          done < <(git diff HEAD --name-only)
+          test -z "$(git ls-files --others --exclude-standard)"
+          "$RUNNER_TEMP/pdf-venv/bin/python" - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+
+          from openpyxl import Workbook, load_workbook
+          from reportlab.pdfgen import canvas
+
+          with TemporaryDirectory() as directory:
+              root = Path(directory)
+              docs = root / "docs"
+              docs.mkdir()
+              pdf = canvas.Canvas(str(docs / "access.pdf"))
+              pdf.drawString(72, 720, "Visitors sign in at the reception desk.")
+              pdf.showPage()
+              excerpt = "Production administrators must use multi-factor authentication."
+              pdf.drawString(72, 720, excerpt)
+              pdf.save()
+              (docs / "audit.txt").write_text("Audit logs are retained for 180 days.")
+              (docs / "keys.md").write_text("Encryption keys rotate every 90 days.")
+              workbook = Workbook()
+              sheet = workbook.active
+              sheet.append(["Question", "Answer", "Source"])
+              sheet.append(["Is multi-factor authentication required for production administrators?"])
+              sheet.append(["How many days are audit logs retained?"])
+              sheet.append(["How often do encryption keys rotate?"])
+              sheet.append(["How often are backups tested?"])
+              sheet.append(["Existing answer", "Manual answer", "Manual source"])
+              workbook.create_sheet("Other")["A1"] = "=1+2"
+              workbook.save(root / "questions.xlsx")
+              subprocess.run(
+                  [sys.executable, "questionnaire.py", str(root / "questions.xlsx"),
+                   str(docs), str(root / "filled.xlsx")],
+                  check=True,
+              )
+              result = load_workbook(root / "filled.xlsx")
+              sheet = result.active
+              assert sheet["B2"].value == excerpt, sheet["B2"].value
+              source = sheet["C2"].value
+              assert "access.pdf" in source and "2" in source, source
+              assert sheet["B3"].value == "Audit logs are retained for 180 days."
+              assert sheet["B4"].value == "Encryption keys rotate every 90 days."
+              assert sheet["B5"].value is None
+              assert sheet["B6"].value == "Manual answer"
+              assert result["Other"]["A1"].value == "=1+2"
+              print("PDF page 2, TXT, Markdown, manual answer and formula verified.")
+          PY
+
+      - name: Save patch in the run log
+        if: always()
+        run: git --no-pager diff -- README.md questionnaire.py requirements.txt
