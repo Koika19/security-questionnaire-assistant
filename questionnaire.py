@@ -1,39 +1,100 @@
-"""Fill a security questionnaire using approved questions and source excerpts."""
+"""Fill a security questionnaire by searching local policy documents."""
 
 import argparse
-import json
-from pathlib import Path
+import re
 import unicodedata
+from dataclasses import dataclass
+from itertools import chain
+from pathlib import Path
 
 from openpyxl import load_workbook
 
 
-def normalize(question):
-    return " ".join(unicodedata.normalize("NFKC", question).casefold().split()).rstrip("?.")
+STOP_WORDS = frozenset(
+    """
+    a an and are as at be by can do does for from has have how in is it of on or
+    our that the their this to use using was were what when where which who will
+    with would you your please describe provide explain
+    в во для до за из и или как какие какой ли на о об от по под при с у
+    что это ваш ваша ваши пожалуйста опишите укажите
+    """.split()
+)
+MIN_COVERAGE = 0.7
+MIN_SCORE_GAP = 0.12
 
 
-def approved_answers(index_path):
-    entries = json.loads(index_path.read_text(encoding="utf-8"))
-    answers = {}
-    for entry in entries:
-        source = entry["source"]
-        excerpt = entry["excerpt"].strip()
-        source_path = index_path.parent / source
-        if not excerpt or excerpt not in source_path.read_text(encoding="utf-8"):
-            raise ValueError(f"Excerpt missing from {source}: {entry['question']}")
-        key = normalize(entry["question"])
-        if not key or key in answers:
-            raise ValueError(f"Invalid or duplicate question: {entry['question']}")
-        answers[key] = (excerpt, source)
-    return answers
+@dataclass(frozen=True)
+class Passage:
+    excerpt: str
+    source: str
+    terms: frozenset[str]
 
 
-def fill_questionnaire(input_path, index_path, output_path, sheet_name=None):
-    if output_path.resolve() in {input_path.resolve(), index_path.resolve()}:
+def search_terms(text):
+    normalized = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+    return frozenset(re.findall(r"[^\W_]+", normalized)) - STOP_WORDS
+
+
+def document_passages(documents):
+    if not documents.is_dir():
+        raise ValueError(f"Document folder not found: {documents}")
+
+    passages = []
+    for path in sorted(documents.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in {".md", ".txt"}:
+            continue
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        source = path.relative_to(documents).as_posix()
+        paragraph = []
+        for number, line in enumerate(chain(lines, ("",)), start=1):
+            if line.strip():
+                paragraph.append(line)
+                continue
+            if paragraph:
+                excerpt = "\n".join(paragraph).strip()
+                terms = search_terms(excerpt)
+                if terms and len(excerpt) <= 32767:
+                    first_line = number - len(paragraph)
+                    last_line = number - 1
+                    location = f"{source}:{first_line}"
+                    if last_line != first_line:
+                        location += f"-{last_line}"
+                    passages.append(Passage(excerpt, location, terms))
+                paragraph.clear()
+
+    if not passages:
+        raise ValueError(
+            "No searchable text found in UTF-8 Markdown or text documents."
+        )
+    return passages
+
+
+def find_passage(question, passages):
+    terms = search_terms(question)
+    if len(terms) < 2:
+        return None
+
+    scores = {}
+    for passage in passages:
+        matched = len(terms & passage.terms)
+        coverage = matched / len(terms)
+        if matched >= 2:
+            scores.setdefault(passage.excerpt, (coverage, passage))
+
+    ranked = sorted(scores.values(), key=lambda item: item[0], reverse=True)
+    if not ranked or ranked[0][0] < MIN_COVERAGE:
+        return None
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < MIN_SCORE_GAP:
+        return None
+    return ranked[0][1]
+
+
+def fill_questionnaire(input_path, documents, output_path, sheet_name=None):
+    if output_path.resolve() == input_path.resolve():
         raise ValueError("Choose a separate output file.")
     if input_path.suffix.lower() != ".xlsx" or output_path.suffix.lower() != ".xlsx":
         raise ValueError("Input and output must use .xlsx.")
-    answers = approved_answers(index_path)
+    passages = document_passages(documents)
     workbook = load_workbook(input_path)
     sheet = workbook[sheet_name] if sheet_name else workbook.active
     columns = {}
@@ -57,11 +118,12 @@ def fill_questionnaire(input_path, index_path, output_path, sheet_name=None):
         source_cell = sheet.cell(row, columns["source"])
         if answer_cell.value is not None or source_cell.value is not None:
             continue
-        match = answers.get(normalize(question))
+        match = find_passage(question, passages)
         if match is None:
             review_rows.append(row)
             continue
-        answer_cell.value, source_cell.value = match
+        answer_cell.value = match.excerpt
+        source_cell.value = match.source
         answer_cell.data_type = source_cell.data_type = "s"
         filled += 1
     with output_path.open("xb") as output_file:
@@ -72,12 +134,16 @@ def fill_questionnaire(input_path, index_path, output_path, sheet_name=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
-    parser.add_argument("index", type=Path)
+    parser.add_argument(
+        "documents", type=Path, help="Folder of Markdown and text documents."
+    )
     parser.add_argument("output", type=Path)
     parser.add_argument("--sheet", help="Worksheet name. Defaults to the active sheet.")
     args = parser.parse_args()
     try:
-        filled, review_rows = fill_questionnaire(args.input, args.index, args.output, args.sheet)
+        filled, review_rows = fill_questionnaire(
+            args.input, args.documents, args.output, args.sheet
+        )
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")
     print(f"Drafted {filled} answers. Rows for manual review: {review_rows}")
