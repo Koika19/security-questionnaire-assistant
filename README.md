@@ -3,11 +3,10 @@ Drafts answers to security questionnaires from company documents, with a source 
 
 ## Local prototype
 
-The prototype fills blank answer cells using approved excerpts from local
-documents. It matches questions after ignoring case, spacing and trailing
-question marks. Before drafting an answer, it checks that the excerpt occurs
-verbatim in the cited document. Unmatched questions stay blank and their row
-numbers are printed for review. The original workbook is used as the template.
+The prototype searches paragraphs in local Markdown and plain-text documents.
+It copies a matching passage into the answer cell and adds the source file
+and line numbers. Questions with weak or competing matches stay blank and
+are listed for manual review. Existing answers and source cells are preserved.
 
 ### Run
 
@@ -28,14 +27,17 @@ example questions:
 | How often are backups tested? | | |
 
 ```sh
-python questionnaire.py questionnaire.xlsx demo/answers.json filled.xlsx
+python questionnaire.py questionnaire.xlsx demo filled.xlsx
 ```
 
-Open `filled.xlsx`. Row 2 contains the quoted policy and source filename.
-Row 3 stays blank and is listed in the terminal for manual review. Supply
-`--sheet 'Sheet name'` to select a worksheet explicitly.
+Open `filled.xlsx`. Row 2 contains the policy excerpt and its source
+(`access-policy.md:3`). Row 3 stays blank and is listed in the terminal.
+Supply `--sheet 'Sheet name'` to select a worksheet explicitly.
 
-To use your own documents, create an answer index like `demo/answers.json`.
-Each entry contains a question, a source path relative to the index and an
-approved excerpt copied from that source. This version supports existing
-`.xlsx` sheets with the three required columns and UTF-8 text sources.
+To use your own documents, replace `demo` in the command with a folder of
+UTF-8 `.md` and `.txt` files. Subfolders are searched automatically. Separate
+paragraphs with blank lines so each excerpt retains its context.
+
+Search runs locally and matches words shared by the question and a document
+paragraph. Review drafts in context before using them. Questions that use
+different terms or require combining several passages may need manual work.
