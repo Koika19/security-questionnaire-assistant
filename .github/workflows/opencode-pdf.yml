@@ -33,7 +33,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP/opencode-bin"
           echo "$RUNNER_TEMP/opencode-bin" >> "$GITHUB_PATH"
           python -m venv "$RUNNER_TEMP/pdf-venv"
-          "$RUNNER_TEMP/pdf-venv/bin/pip" install 'openpyxl==3.1.5' 'pypdf>=6,<7' reportlab
+          "$RUNNER_TEMP/pdf-venv/bin/pip" install 'openpyxl==3.1.5' 'pypdf==5.9.0' reportlab
 
       - name: Run free OpenCode on the public code
         run: |
@@ -50,7 +50,7 @@ jobs:
           JSON
           trap 'rm -f opencode.json' EXIT
           opencode run --standalone --model "$OPENCODE_MODEL" \
-            'Выполни первый технический шаг из плана портфолио Koika19. Добавь поиск по текстовым PDF с pypdf в questionnaire.py. Сохрани поиск по Markdown и TXT, структуру Excel и существующие ответы. Цитата из PDF должна содержать имя файла и номер страницы, страницы считаются с единицы. Обнови requirements.txt и добавь в README пояснения на русском и английском. Меняй только эти три файла. Проверку выполнит отдельный шаг GitHub Actions. Не коммить и не публикуй.'
+            'Доработай поддержку PDF в questionnaire.py по замечаниям ревью. Сохрани поиск по Markdown, TXT, структуру Excel и существующие ответы. Любой нечитаемый, повреждённый или защищённый паролем PDF должен быть явно указан как пропущенный с относительным именем файла и понятной причиной; он не должен прерывать обработку других PDF, Markdown и TXT. Обрабатывай ошибки создания PdfReader, чтения дерева страниц и извлечения текста, включая неожиданные исключения библиотеки. Если ошибка страницы не мешает чтению остальных страниц, продолжай и отдельно отметь частичную обработку. Не пытайся угадывать пароль; можно попробовать пустой пароль. Если после пропусков не осталось текста, покажи понятную диагностическую ошибку со списком пропусков. CLI должен напечатать сводку прочитанных/пропущенных документов. Обнови README по-русски и по-английски. Меняй только questionnaire.py, requirements.txt и README.md. Не коммить и не публикуй.'
 
       - name: Verify the generated patch
         run: |
@@ -72,6 +72,7 @@ jobs:
 
           from openpyxl import Workbook, load_workbook
           from reportlab.pdfgen import canvas
+          from pypdf import PdfWriter
 
           with TemporaryDirectory() as directory:
               root = Path(directory)
@@ -83,6 +84,12 @@ jobs:
               excerpt = "Production administrators must use multi-factor authentication."
               pdf.drawString(72, 720, excerpt)
               pdf.save()
+              writer = PdfWriter()
+              writer.add_blank_page(width=72, height=72)
+              writer.encrypt(user_password="secret")
+              with (docs / "encrypted.pdf").open("wb") as stream:
+                  writer.write(stream)
+              (docs / "corrupt.pdf").write_bytes(b"not a PDF")
               (docs / "audit.txt").write_text("Audit logs are retained for 180 days.")
               (docs / "keys.md").write_text("Encryption keys rotate every 90 days.")
               workbook = Workbook()
@@ -95,11 +102,17 @@ jobs:
               sheet.append(["Existing answer", "Manual answer", "Manual source"])
               workbook.create_sheet("Other")["A1"] = "=1+2"
               workbook.save(root / "questions.xlsx")
-              subprocess.run(
+              completed = subprocess.run(
                   [sys.executable, "questionnaire.py", str(root / "questions.xlsx"),
                    str(docs), str(root / "filled.xlsx")],
                   check=True,
+                  capture_output=True,
+                  text=True,
               )
+              output = completed.stdout + completed.stderr
+              assert "corrupt.pdf" in output, output
+              assert "encrypted.pdf" in output, output
+              assert "skip" in output.casefold(), output
               result = load_workbook(root / "filled.xlsx")
               sheet = result.active
               assert sheet["B2"].value == excerpt, sheet["B2"].value
@@ -110,7 +123,7 @@ jobs:
               assert sheet["B5"].value is None
               assert sheet["B6"].value == "Manual answer"
               assert result["Other"]["A1"].value == "=1+2"
-              print("PDF page 2, TXT, Markdown, manual answer and formula verified.")
+              print("PDF page 2, TXT, Markdown, manual answer, formula, corrupt-PDF skip and encrypted-PDF skip verified.")
           PY
 
       - name: Review the verified patch with a second free agent
@@ -130,7 +143,7 @@ jobs:
           trap 'rm -f opencode.json' EXIT
           patch="$(git --no-pager diff -- README.md questionnaire.py requirements.txt)"
           opencode run --standalone --model opencode/mimo-v2.6-flash-free \
-            "Ты независимый ревьюер. Прочитай diff. Проверь номера страниц PDF, ошибки чтения, сохранение обработки Markdown и TXT и существующих ответов. Коротко перечисли замечания по-русски с указанием файла. Код менять не нужно.
+            "Ты независимый ревьюер. Прочитай diff. Проверь обработку повреждённых и зашифрованных PDF, продолжение обработки других документов, номера страниц, partial failures, Markdown/TXT и существующие ответы. Найди конкретные ошибки с указанием файла и сценария. Код менять не нужно.
 
           $patch"
 
