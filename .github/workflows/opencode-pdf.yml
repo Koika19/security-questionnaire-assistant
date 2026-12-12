@@ -113,6 +113,27 @@ jobs:
               print("PDF page 2, TXT, Markdown, manual answer and formula verified.")
           PY
 
+      - name: Review the verified patch with a second free agent
+        run: |
+          cat > opencode.json <<'JSON'
+          {
+            "permissions": [
+              {"action":"edit","resource":"*","effect":"deny"},
+              {"action":"shell","resource":"*","effect":"deny"},
+              {"action":"webfetch","resource":"*","effect":"deny"},
+              {"action":"websearch","resource":"*","effect":"deny"},
+              {"action":"external_directory","resource":"*","effect":"deny"},
+              {"action":"subagent","resource":"*","effect":"deny"}
+            ]
+          }
+          JSON
+          trap 'rm -f opencode.json' EXIT
+          patch="$(git --no-pager diff -- README.md questionnaire.py requirements.txt)"
+          opencode run --standalone --model opencode/mimo-v2.6-flash-free \
+            "Ты независимый ревьюер. Прочитай diff. Проверь номера страниц PDF, ошибки чтения, сохранение обработки Markdown и TXT и существующих ответов. Коротко перечисли замечания по-русски с указанием файла. Код менять не нужно.
+
+          $patch"
+
       - name: Save patch in the run log
         if: always()
         run: git --no-pager diff -- README.md questionnaire.py requirements.txt
