@@ -24,6 +24,8 @@ python questionnaire.py questionnaire.xlsx demo заполненная-анке�
 `security-policy.pdf:page 2`. Сканированные PDF без текстового слоя не
 обрабатываются.
 
+Проверки можно запустить командой `python -m unittest discover -s tests`.
+
 Проверьте черновые ответы по исходным документам перед использованием.
 Вопросы с разными терминами или требующие объединить несколько фрагментов
 могут нуждаться в ручной обработке.
@@ -72,3 +74,5 @@ Search runs locally and matches words shared by the question and a document
 paragraph. Review drafts in context before using them. Questions that use
 different terms or require combining several passages may need manual work.
 Scanned PDFs without a text layer are not searchable.
+
+Run the automated checks with `python -m unittest discover -s tests`.
