@@ -1,0 +1,7 @@
+[
+  {
+    "question": "Is multi-factor authentication required for production administrators?",
+    "source": "access-policy.md",
+    "excerpt": "Production administrators must use multi-factor authentication."
+  }
+]
