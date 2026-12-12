@@ -2,6 +2,7 @@
 
 import argparse
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
 from itertools import chain
@@ -36,31 +37,90 @@ def search_terms(text):
     return frozenset(re.findall(r"[^\W_]+", normalized)) - STOP_WORDS
 
 
-def document_passages(documents):
+def concise_error(error):
+    detail = str(error).strip() or type(error).__name__
+    return f"{type(error).__name__}: {detail[:200]}"
+
+
+def pdf_passages(path, documents):
+    source = path.relative_to(documents).as_posix()
+    passages = []
+    skipped = []
+    has_extractable_text = False
+    page_number = 0
+
+    try:
+        reader = PdfReader(path)
+        try:
+            encrypted = reader.is_encrypted
+        except AttributeError:
+            encrypted = False
+        if encrypted:
+            try:
+                if not reader.decrypt(""):
+                    return passages, [(source, "encrypted PDF; password required")]
+            except Exception as error:
+                return passages, [
+                    (source, f"encrypted PDF could not be opened: {concise_error(error)}")
+                ]
+
+        try:
+            for page_number, page in enumerate(reader.pages, start=1):
+                try:
+                    text = (page.extract_text() or "").strip()
+                except Exception as error:
+                    skipped.append(
+                        (
+                            source,
+                            f"page {page_number} could not be extracted: {concise_error(error)}",
+                        )
+                    )
+                    continue
+
+                if not text:
+                    continue
+                has_extractable_text = True
+
+                for excerpt in re.split(r"\n\s*\n", text):
+                    excerpt = excerpt.strip()
+                    terms = search_terms(excerpt)
+                    if not terms:
+                        continue
+                    if len(excerpt) > 32767:
+                        skipped.append(
+                            (source, f"page {page_number} exceeds Excel's cell limit")
+                        )
+                        continue
+                    passages.append(
+                        Passage(excerpt, f"{source}:page {page_number}", terms)
+                    )
+        except Exception as error:
+            location = f"page {page_number + 1}" if page_number else "page list"
+            skipped.append(
+                (source, f"could not read {location}: {concise_error(error)}")
+            )
+    except Exception as error:
+        skipped.append((source, f"could not open PDF: {concise_error(error)}"))
+
+    if not has_extractable_text and not skipped:
+        skipped.append((source, "no extractable text; PDF may be scanned or empty"))
+    return passages, skipped
+
+
+def document_passages(documents, skipped_documents=None):
     if not documents.is_dir():
         raise ValueError(f"Document folder not found: {documents}")
 
+    skipped_documents = skipped_documents if skipped_documents is not None else []
     passages = []
     for path in sorted(documents.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in {".md", ".txt", ".pdf"}:
             continue
         source = path.relative_to(documents).as_posix()
         if path.suffix.lower() == ".pdf":
-            try:
-                reader = PdfReader(path)
-            except Exception as error:
-                raise ValueError(f"Could not read PDF {source}: {error}") from error
-            for page_number, page in enumerate(reader.pages, start=1):
-                text = page.extract_text()
-                if not text or not text.strip():
-                    continue
-                for excerpt in re.split(r"\n\s*\n", text.strip()):
-                    excerpt = excerpt.strip()
-                    terms = search_terms(excerpt)
-                    if terms and len(excerpt) <= 32767:
-                        passages.append(
-                            Passage(excerpt, f"{source}:page {page_number}", terms)
-                        )
+            pdf_items, pdf_skips = pdf_passages(path, documents)
+            passages.extend(pdf_items)
+            skipped_documents.extend(pdf_skips)
             continue
 
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -82,8 +142,13 @@ def document_passages(documents):
                 paragraph.clear()
 
     if not passages:
+        skipped_summary = "; ".join(
+            f"{source} ({reason})" for source, reason in skipped_documents
+        )
+        detail = f" Skipped documents: {skipped_summary}." if skipped_summary else ""
         raise ValueError(
             "No searchable text found in UTF-8 Markdown, text or text-layer PDF documents."
+            + detail
         )
     return passages
 
@@ -108,12 +173,14 @@ def find_passage(question, passages):
     return ranked[0][1]
 
 
-def fill_questionnaire(input_path, documents, output_path, sheet_name=None):
+def fill_questionnaire(
+    input_path, documents, output_path, sheet_name=None, skipped_documents=None
+):
     if output_path.resolve() == input_path.resolve():
         raise ValueError("Choose a separate output file.")
     if input_path.suffix.lower() != ".xlsx" or output_path.suffix.lower() != ".xlsx":
         raise ValueError("Input and output must use .xlsx.")
-    passages = document_passages(documents)
+    passages = document_passages(documents, skipped_documents)
     workbook = load_workbook(input_path)
     sheet = workbook[sheet_name] if sheet_name else workbook.active
     columns = {}
@@ -154,17 +221,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument(
-        "documents", type=Path, help="Folder of Markdown and text documents."
+        "documents", type=Path, help="Folder of PDF, Markdown and text documents."
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--sheet", help="Worksheet name. Defaults to the active sheet.")
     args = parser.parse_args()
+    skipped_documents = []
     try:
         filled, review_rows = fill_questionnaire(
-            args.input, args.documents, args.output, args.sheet
+            args.input,
+            args.documents,
+            args.output,
+            args.sheet,
+            skipped_documents,
         )
     except (OSError, KeyError, TypeError, ValueError) as error:
+        for source, reason in skipped_documents:
+            print(f"Skipped document {source}: {reason}", file=sys.stderr)
         parser.exit(1, f"Error: {error}\n")
+    for source, reason in skipped_documents:
+        print(f"Skipped document {source}: {reason}", file=sys.stderr)
     print(f"Drafted {filled} answers. Rows for manual review: {review_rows}")
 
 
