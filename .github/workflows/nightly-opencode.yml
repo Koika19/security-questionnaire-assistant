@@ -51,7 +51,7 @@ jobs:
         run: |
           branch="codex/nightly-agent-$(TZ=Europe/Moscow date +%F)"
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-            git fetch origin "$branch"
+            git fetch origin "$branch:refs/remotes/origin/$branch"
             git switch --track -c "$branch" "origin/$branch"
           else
             git switch -c "$branch"
