@@ -11,6 +11,8 @@ on:
   push:
     branches:
       - main
+    paths:
+      - .github/workflows/nightly-opencode.yml
   workflow_dispatch:
 
 permissions:
