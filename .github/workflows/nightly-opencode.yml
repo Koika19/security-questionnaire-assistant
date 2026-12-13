@@ -16,8 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: nightly-free-model-coding
@@ -27,15 +26,18 @@ jobs:
   nightly:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
+      branch: ${{ steps.branch.outputs.branch }}
+      base_sha: ${{ steps.branch.outputs.base_sha }}
     env:
       GIT_TERMINAL_PROMPT: "0"
       OPENCODE_MODEL: opencode/deepseek-v4.1-flash-free
       REVIEW_MODEL: opencode/mimo-v2.6-flash-free
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Install OpenCode and project dependencies
         run: |
@@ -48,6 +50,7 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Create isolated proposal branch
+        id: branch
         run: |
           branch="codex/nightly-agent-$(TZ=Europe/Moscow date +%F)"
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
@@ -56,7 +59,8 @@ jobs:
           else
             git switch -c "$branch"
           fi
-          echo "Working branch: $branch"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Implement one queued task with DeepSeek Free
         run: |
@@ -153,26 +157,75 @@ jobs:
             | tee "$RUNNER_TEMP/review.txt"
           grep -q '^PASS$' "$RUNNER_TEMP/review.txt"
 
-      - name: Publish a draft pull request
+      - name: Store the reviewed patch
         if: steps.patch.outputs.has_changes == 'true'
+        run: git diff HEAD --binary --output="$RUNNER_TEMP/nightly.patch"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.patch.outputs.has_changes == 'true'
+        with:
+          name: nightly-patch
+          path: ${{ runner.temp }}/nightly.patch
+          retention-days: 1
+
+  publish:
+    needs: nightly
+    if: github.ref == 'refs/heads/main' && needs.nightly.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      BRANCH: ${{ needs.nightly.outputs.branch }}
+      BASE_SHA: ${{ needs.nightly.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: nightly-patch
+          path: ${{ runner.temp }}/nightly-patch
+
+      - name: Publish a draft pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          [[ "$BRANCH" =~ ^codex/nightly-agent-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH:refs/remotes/origin/$BRANCH"
+            git switch --track -c "$BRANCH" "origin/$BRANCH"
+          else
+            git switch -c "$BRANCH"
+          fi
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git apply --index \
+            --include=questionnaire.py --include=README.md \
+            --include=.github/NIGHTLY_TASKS.md --include='tests/*' \
+            "$RUNNER_TEMP/nightly-patch/nightly.patch"
+          git diff --cached --check
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add questionnaire.py README.md .github/NIGHTLY_TASKS.md tests
           git commit -m "Complete nightly queued task"
-          branch="$(git branch --show-current)"
-          git push --set-upstream origin "$branch"
+          git push --set-upstream origin "$BRANCH"
           cat > "$RUNNER_TEMP/pr-body.md" <<'BODY'
-          ## Изменения
-          В этой ночной сессии выполнены задачи из очереди с регрессионными тестами. Запуски обновляют один черновой PR.
+          ## Changes
+          The nightly agent completed a queued task with regression tests. This PR stays in draft for human review.
 
-          ## Проверки
-          - Автоматические тесты и smoke check демо прошли для каждого добавления.
-          - Независимое ревью выполнено MiMo Free.
-          - PR остаётся черновиком; автоматического слияния нет.
+          ## Изменения
+          Ночной агент выполнил задачу из очереди с регрессионными тестами. PR остаётся черновиком для ручного ревью.
+
+          ## Проверки / Checks
+          - Unit tests and the demo questionnaire smoke check passed.
+          - Прошли модульные тесты и проверка демо-анкеты.
+          - Independent MiMo Free review passed.
+          - Пройдено независимое ревью MiMo Free.
           BODY
-          if gh pr list --head "$branch" --state open --json number --jq 'length' | grep -q '[1-9]'; then
+          pr_count="$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')"
+          if [[ "$pr_count" != 0 ]]; then
             echo "Updated the existing nightly draft PR."
           else
-            gh pr create --draft --base main --head "$branch" --title "Ночная задача: проверенное улучшение проекта" --body-file "$RUNNER_TEMP/pr-body.md"
+            gh pr create --draft --base main --head "$BRANCH" --title "Nightly improvement / Ночное улучшение" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
