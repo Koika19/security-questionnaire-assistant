@@ -1,0 +1,231 @@
+name: Nightly free-model coding
+
+on:
+  schedule:
+    - cron: "30 21 * * *"
+    - cron: "0 23 * * *"
+    - cron: "30 0 * * *"
+    - cron: "0 2 * * *"
+    - cron: "30 3 * * *"
+    - cron: "30 4 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/nightly-opencode.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-free-model-coding
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
+      branch: ${{ steps.branch.outputs.branch }}
+      base_sha: ${{ steps.branch.outputs.base_sha }}
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      OPENCODE_MODEL: opencode/deepseek-v4.1-flash-free
+      REVIEW_MODEL: opencode/mimo-v2.6-flash-free
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install OpenCode and project dependencies
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz \
+            -o "$RUNNER_TEMP/opencode.tar.gz"
+          mkdir "$RUNNER_TEMP/opencode-bin"
+          tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP/opencode-bin"
+          echo "$RUNNER_TEMP/opencode-bin" >> "$GITHUB_PATH"
+          python -m pip install -r requirements.txt
+
+      - name: Create isolated proposal branch
+        id: branch
+        run: |
+          branch="codex/nightly-agent-$(TZ=Europe/Moscow date +%F)"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch:refs/remotes/origin/$branch"
+            git switch --track -c "$branch" "origin/$branch"
+          else
+            git switch -c "$branch"
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Implement one queued task with DeepSeek Free
+        run: |
+          cat > opencode.json <<'JSON'
+          {
+            "permissions": [
+              {"action":"shell","resource":"*","effect":"deny"},
+              {"action":"webfetch","resource":"*","effect":"deny"},
+              {"action":"websearch","resource":"*","effect":"deny"},
+              {"action":"external_directory","resource":"*","effect":"deny"},
+              {"action":"subagent","resource":"*","effect":"deny"}
+            ]
+          }
+          JSON
+          trap 'rm -f opencode.json' EXIT
+          opencode run --standalone --model "$OPENCODE_MODEL" \
+            'Прочитай .github/NIGHTLY_TASKS.md. Реализуй только первую незакрытую задачу. Если задач нет, не меняй файлы. Сохрани русские пояснения. Добавь регрессионные тесты для изменения. Не запускай команды и не выходи в интернет. Можно менять только questionnaire.py, README.md, .github/NIGHTLY_TASKS.md и файлы tests/. После реализации отметь выполненную задачу [x] в очереди; PR будет создан только после успешных проверок.'
+
+      - name: Validate patch boundaries
+        id: patch
+        run: |
+          git add -N .
+          if git diff --quiet; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "No queued task produced a patch."
+            exit 0
+          fi
+          python - <<'PY'
+          import subprocess
+          allowed = ("questionnaire.py", "README.md", ".github/NIGHTLY_TASKS.md", "tests/")
+          status = subprocess.check_output(["git", "status", "--porcelain"], text=True)
+          paths = [line[3:] for line in status.splitlines()]
+          unexpected = [path for path in paths if not (path in allowed[:3] or path.startswith(allowed[3]))]
+          if unexpected:
+              raise SystemExit(f"Unexpected changed paths: {unexpected}")
+          if not any(path.startswith("tests/") for path in paths):
+              raise SystemExit("A queued code task must include regression tests.")
+          PY
+          git diff --check
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify unit tests and demo questionnaire
+        if: steps.patch.outputs.has_changes == 'true'
+        run: |
+          python -m unittest discover -s tests -v
+          python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import subprocess
+          import sys
+          from openpyxl import Workbook, load_workbook
+
+          with TemporaryDirectory() as temp:
+              root = Path(temp)
+              source = root / "input.xlsx"
+              output = root / "output.xlsx"
+              book = Workbook()
+              sheet = book.active
+              sheet.append(["Question", "Answer", "Source"])
+              sheet.append(["Is multi-factor authentication required for production administrators?"])
+              sheet.append(["How often are backups tested?"])
+              book.save(source)
+              subprocess.run(
+                  [sys.executable, "questionnaire.py", str(source),
+                   "demo/answers.json", str(output)],
+                  check=True,
+              )
+              result = load_workbook(output).active
+              assert result["B2"].value == "Production administrators must use multi-factor authentication."
+              assert result["C2"].value == "access-policy.md"
+              assert result["B3"].value is None
+          print("Demo questionnaire smoke check passed.")
+          PY
+
+      - name: Independent review with MiMo Free
+        if: steps.patch.outputs.has_changes == 'true'
+        run: |
+          cat > opencode.json <<'JSON'
+          {
+            "permissions": [
+              {"action":"edit","resource":"*","effect":"deny"},
+              {"action":"shell","resource":"*","effect":"deny"},
+              {"action":"webfetch","resource":"*","effect":"deny"},
+              {"action":"websearch","resource":"*","effect":"deny"},
+              {"action":"external_directory","resource":"*","effect":"deny"},
+              {"action":"subagent","resource":"*","effect":"deny"}
+            ]
+          }
+          JSON
+          trap 'rm -f opencode.json' EXIT
+          patch="$(git --no-pager diff -- .github/NIGHTLY_TASKS.md README.md questionnaire.py tests)"
+          opencode run --standalone --model "$REVIEW_MODEL" \
+            "Независимо проверь diff и тесты. Не изменяй файлы. Если видишь конкретную ошибку, напиши первой строкой BLOCK и затем кратко опиши её. Если ошибок не видишь, напиши первой строкой PASS, затем укажи риск или ограничение.\n\n$patch" \
+            | tee "$RUNNER_TEMP/review.txt"
+          grep -q '^PASS$' "$RUNNER_TEMP/review.txt"
+
+      - name: Store the reviewed patch
+        if: steps.patch.outputs.has_changes == 'true'
+        run: git diff HEAD --binary --output="$RUNNER_TEMP/nightly.patch"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.patch.outputs.has_changes == 'true'
+        with:
+          name: nightly-patch
+          path: ${{ runner.temp }}/nightly.patch
+          retention-days: 1
+
+  publish:
+    needs: nightly
+    if: github.ref == 'refs/heads/main' && needs.nightly.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      BRANCH: ${{ needs.nightly.outputs.branch }}
+      BASE_SHA: ${{ needs.nightly.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: nightly-patch
+          path: ${{ runner.temp }}/nightly-patch
+
+      - name: Publish a draft pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$BRANCH" =~ ^codex/nightly-agent-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH:refs/remotes/origin/$BRANCH"
+            git switch --track -c "$BRANCH" "origin/$BRANCH"
+          else
+            git switch -c "$BRANCH"
+          fi
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git apply --index \
+            --include=questionnaire.py --include=README.md \
+            --include=.github/NIGHTLY_TASKS.md --include='tests/*' \
+            "$RUNNER_TEMP/nightly-patch/nightly.patch"
+          git diff --cached --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Complete nightly queued task"
+          git push --set-upstream origin "$BRANCH"
+          cat > "$RUNNER_TEMP/pr-body.md" <<'BODY'
+          ## Changes
+          The nightly agent completed a queued task with regression tests. This PR stays in draft for human review.
+
+          ## Изменения
+          Ночной агент выполнил задачу из очереди с регрессионными тестами. PR остаётся черновиком для ручного ревью.
+
+          ## Проверки / Checks
+          - Unit tests and the demo questionnaire smoke check passed.
+          - Прошли модульные тесты и проверка демо-анкеты.
+          - Independent MiMo Free review passed.
+          - Пройдено независимое ревью MiMo Free.
+          BODY
+          pr_count="$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')"
+          if [[ "$pr_count" != 0 ]]; then
+            echo "Updated the existing nightly draft PR."
+          else
+            gh pr create --draft --base main --head "$BRANCH" --title "Nightly improvement / Ночное улучшение" --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
