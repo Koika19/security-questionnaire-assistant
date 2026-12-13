@@ -37,5 +37,7 @@ Row 3 stays blank and is listed in the terminal for manual review. Supply
 
 To use your own documents, create an answer index like `demo/answers.json`.
 Each entry contains a question, a source path relative to the index and an
-approved excerpt copied from that source. This version supports existing
-`.xlsx` sheets with the three required columns and UTF-8 text sources.
+approved excerpt copied from that source. Source paths must stay inside the
+index directory: absolute paths and relative paths escaping it via `..` are
+rejected. This version supports existing `.xlsx` sheets with the three
+required columns and UTF-8 text sources.

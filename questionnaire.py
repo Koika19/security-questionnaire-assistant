@@ -14,11 +14,20 @@ def normalize(question):
 
 def approved_answers(index_path):
     entries = json.loads(index_path.read_text(encoding="utf-8"))
+    index_dir = index_path.parent.resolve()
     answers = {}
     for entry in entries:
         source = entry["source"]
         excerpt = entry["excerpt"].strip()
-        source_path = index_path.parent / source
+        source_path = (index_path.parent / source).resolve()
+        # Источники должны находиться внутри каталога индекса: запрещаем
+        # абсолютные пути и относительные пути с выходом через "..".
+        try:
+            source_path.relative_to(index_dir)
+        except ValueError:
+            raise ValueError(
+                f"Source must stay inside the index directory: {source}"
+            ) from None
         if not excerpt or excerpt not in source_path.read_text(encoding="utf-8"):
             raise ValueError(f"Excerpt missing from {source}: {entry['question']}")
         key = normalize(entry["question"])

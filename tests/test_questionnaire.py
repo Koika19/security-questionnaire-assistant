@@ -108,6 +108,69 @@ class FillQuestionnaireTests(unittest.TestCase):
         self.assertEqual(result["Notes"]["A1"].value, "Keep notes")
         self.assertEqual(result["Notes"]["B2"].value, 42)
 
+    def write_index(self, index_path, entries):
+        index_path.write_text(
+            json.dumps(entries, ensure_ascii=False), encoding="utf-8"
+        )
+        return index_path
+
+    def test_relative_parent_source_is_rejected(self):
+        # Источник с "../" не должен выходить за пределы каталога индекса.
+        index_dir = self.root / "index"
+        index_dir.mkdir()
+        outside_path = self.root / "outside.md"
+        outside_path.write_text(EXCERPT, encoding="utf-8")
+        index_path = self.write_index(
+            index_dir / "answers.json",
+            [{"question": QUESTION, "source": "../outside.md", "excerpt": EXCERPT}],
+        )
+
+        with self.assertRaisesRegex(ValueError, "inside the index directory"):
+            questionnaire.approved_answers(index_path)
+
+    def test_absolute_source_is_rejected(self):
+        # Абсолютный путь за пределами каталога индекса запрещён.
+        index_dir = self.root / "index"
+        index_dir.mkdir()
+        outside_path = self.root / "outside.md"
+        outside_path.write_text(EXCERPT, encoding="utf-8")
+        index_path = self.write_index(
+            index_dir / "answers.json",
+            [
+                {
+                    "question": QUESTION,
+                    "source": str(outside_path.resolve()),
+                    "excerpt": EXCERPT,
+                }
+            ],
+        )
+
+        with self.assertRaisesRegex(ValueError, "inside the index directory"):
+            questionnaire.approved_answers(index_path)
+
+    def test_nested_source_inside_index_is_allowed(self):
+        # Вложенный путь внутри каталога индекса по-прежнему разрешён.
+        index_dir = self.root / "index"
+        docs_dir = index_dir / "docs"
+        docs_dir.mkdir(parents=True)
+        (docs_dir / "policy.md").write_text(EXCERPT, encoding="utf-8")
+        index_path = self.write_index(
+            index_dir / "answers.json",
+            [
+                {
+                    "question": QUESTION,
+                    "source": "docs/policy.md",
+                    "excerpt": EXCERPT,
+                }
+            ],
+        )
+
+        answers = questionnaire.approved_answers(index_path)
+
+        self.assertEqual(
+            answers[questionnaire.normalize(QUESTION)], (EXCERPT, "docs/policy.md")
+        )
+
     def test_unknown_question_stays_empty_and_is_reported(self):
         workbook = Workbook()
         sheet = workbook.active
