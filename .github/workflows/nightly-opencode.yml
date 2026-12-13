@@ -2,7 +2,15 @@ name: Nightly free-model coding
 
 on:
   schedule:
-    - cron: "17 23 * * *"
+    - cron: "30 21 * * *"
+    - cron: "0 23 * * *"
+    - cron: "30 0 * * *"
+    - cron: "0 2 * * *"
+    - cron: "30 3 * * *"
+    - cron: "30 4 * * *"
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -27,19 +35,7 @@ jobs:
         with:
           persist-credentials: true
 
-      - name: Avoid duplicate open nightly PRs
-        id: gate
-        run: |
-          open_count=$(gh pr list --base main --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("codex/nightly-agent-"))] | length')
-          if [ "$open_count" -gt 0 ]; then
-            echo "run_agent=false" >> "$GITHUB_OUTPUT"
-            echo "An earlier nightly PR is still open; skipping to avoid duplicate work."
-          else
-            echo "run_agent=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Install OpenCode and project dependencies
-        if: steps.gate.outputs.run_agent == 'true'
         run: |
           curl --fail --silent --show-error --location \
             https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz \
@@ -50,13 +46,17 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Create isolated proposal branch
-        if: steps.gate.outputs.run_agent == 'true'
         run: |
-          branch="codex/nightly-agent-$(date -u +%F)"
-          git switch -c "$branch"
+          branch="codex/nightly-agent-$(TZ=Europe/Moscow date +%F)"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch"
+            git switch --track -c "$branch" "origin/$branch"
+          else
+            git switch -c "$branch"
+          fi
+          echo "Working branch: $branch"
 
       - name: Implement one queued task with DeepSeek Free
-        if: steps.gate.outputs.run_agent == 'true'
         run: |
           cat > opencode.json <<'JSON'
           {
@@ -75,7 +75,6 @@ jobs:
 
       - name: Validate patch boundaries
         id: patch
-        if: steps.gate.outputs.run_agent == 'true'
         run: |
           git add -N .
           if git diff --quiet; then
@@ -98,7 +97,7 @@ jobs:
           echo "has_changes=true" >> "$GITHUB_OUTPUT"
 
       - name: Verify unit tests and demo questionnaire
-        if: steps.gate.outputs.run_agent == 'true' && steps.patch.outputs.has_changes == 'true'
+        if: steps.patch.outputs.has_changes == 'true'
         run: |
           python -m unittest discover -s tests -v
           python - <<'PY'
@@ -131,7 +130,7 @@ jobs:
           PY
 
       - name: Independent review with MiMo Free
-        if: steps.gate.outputs.run_agent == 'true' && steps.patch.outputs.has_changes == 'true'
+        if: steps.patch.outputs.has_changes == 'true'
         run: |
           cat > opencode.json <<'JSON'
           {
@@ -153,20 +152,25 @@ jobs:
           grep -q '^PASS$' "$RUNNER_TEMP/review.txt"
 
       - name: Publish a draft pull request
-        if: steps.gate.outputs.run_agent == 'true' && steps.patch.outputs.has_changes == 'true'
+        if: steps.patch.outputs.has_changes == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add questionnaire.py README.md .github/NIGHTLY_TASKS.md tests
           git commit -m "Complete nightly queued task"
-          git push --set-upstream origin HEAD
+          branch="$(git branch --show-current)"
+          git push --set-upstream origin "$branch"
           cat > "$RUNNER_TEMP/pr-body.md" <<'BODY'
           ## Изменения
-          Выполнена одна задача из очереди ночной разработки с регрессионными тестами.
+          В этой ночной сессии выполнены задачи из очереди с регрессионными тестами. Запуски обновляют один черновой PR.
 
           ## Проверки
-          - Автоматические тесты и smoke check демо прошли.
+          - Автоматические тесты и smoke check демо прошли для каждого добавления.
           - Независимое ревью выполнено MiMo Free.
-          - PR создаётся черновиком; автоматического слияния нет.
+          - PR остаётся черновиком; автоматического слияния нет.
           BODY
-          gh pr create --draft --base main --title "Ночная задача: проверенное улучшение проекта" --body-file "$RUNNER_TEMP/pr-body.md"
+          if gh pr list --head "$branch" --state open --json number --jq 'length' | grep -q '[1-9]'; then
+            echo "Updated the existing nightly draft PR."
+          else
+            gh pr create --draft --base main --head "$branch" --title "Ночная задача: проверенное улучшение проекта" --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
