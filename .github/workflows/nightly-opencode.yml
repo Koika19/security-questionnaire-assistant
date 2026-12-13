@@ -124,7 +124,7 @@ jobs:
                   check=True,
               )
               result = load_workbook(output).active
-              assert result["B2"].value == "Multi-factor authentication is required for production administrators."
+              assert result["B2"].value == "Production administrators must use multi-factor authentication."
               assert result["C2"].value == "access-policy.md"
               assert result["B3"].value is None
           print("Demo questionnaire smoke check passed.")
